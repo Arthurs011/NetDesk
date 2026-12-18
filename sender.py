@@ -27,7 +27,7 @@ pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.01
 
 
-def changed_region(prev_gray, gray, min_ratio=0.0008, margin=6):
+def changed_region(prev_gray, gray, min_ratio=0.0001, margin=6):
     diff = cv2.absdiff(prev_gray, gray)
 
     if float(np.count_nonzero(diff > 24)) / diff.size < min_ratio:

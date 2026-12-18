@@ -108,11 +108,14 @@ class ClientApp:
             top, text="Downloads", command=self.open_downloads
         ).pack(side="left", padx=(6, 0))
 
-        self.fps_label = tk.Label(top, text="FPS: -")
-        self.fps_label.pack(side="right", padx=6)
+        status_bar = tk.Frame(self.root, padx=10, pady=4)
+        status_bar.pack(side="bottom", fill="x")
 
-        self.status_label = tk.Label(top, text="Disconnected", fg="#c33")
-        self.status_label.pack(side="right")
+        self.status_label = tk.Label(status_bar, text="Disconnected", fg="#c33", anchor="w")
+        self.status_label.pack(side="left")
+
+        self.fps_label = tk.Label(status_bar, text="FPS: -", anchor="e")
+        self.fps_label.pack(side="right")
 
         self.canvas = tk.Canvas(
             self.root,
@@ -121,7 +124,7 @@ class ClientApp:
             bg="#111",
             highlightthickness=0,
         )
-        self.canvas.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.canvas.pack(fill="both", expand=True, padx=10, pady=(0, 2))
 
         self.canvas.bind("<Motion>", self.on_mouse_move)
         self.canvas.bind("<ButtonPress-1>", lambda e: self.on_mouse_button(e, "left", "down"))

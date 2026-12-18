@@ -1,173 +1,137 @@
-<div align="center">
-
-<img src="./docs/media/hero-banner.webp" alt="NetDesk — Encrypted LAN Remote Desktop Showcase (30 FPS)" width="100%" />
-
-<br />
-<br />
-
 # NetDesk
 
-**Encrypted LAN Remote Desktop Control in Python — Live Delta Video, Input Control, Multi-Monitor, File Push, Clipboard Sync & UDP Voice Relay**
+LAN remote desktop control written in Python — live delta-encoded screen streaming, mouse & keyboard control, multi-monitor switching, bidirectional file transfer, clipboard sync, and optional UDP voice relay over an encrypted, password-authenticated connection.
 
-<p>
-  <a href="https://github.com/Arthurs011/NetDesk"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.10+" /></a>
-  <img src="https://img.shields.io/badge/Transport-Fernet%20AES--128-10B981?style=for-the-badge&logo=letsencrypt&logoColor=white" alt="Fernet AES-128" />
-  <img src="https://img.shields.io/badge/Auth-HMAC--SHA256%20%2B%20PBKDF2-22D3EE?style=for-the-badge" alt="HMAC-SHA256 + PBKDF2" />
-  <img src="https://img.shields.io/badge/Video-30%20FPS%20Delta%20JPEG-8B5CF6?style=for-the-badge" alt="Delta JPEG" />
-  <img src="https://img.shields.io/badge/Tests-21%20Passed-10B981?style=for-the-badge&logo=pytest&logoColor=white" alt="21 Tests Passing" />
-  <img src="https://img.shields.io/badge/Lint-Ruff%20Clean-F59E0B?style=for-the-badge&logo=ruff&logoColor=white" alt="Ruff Clean" />
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](./pyproject.toml)
+[![Tests](https://img.shields.io/badge/tests-21%20passed-2ea043)](./tests)
+[![Ruff](https://img.shields.io/badge/lint-ruff%20clean-2ea043)](./pyproject.toml)
+[![License: PoC](https://img.shields.io/badge/status-LAN%20PoC-58a6ff)](#status)
+
+<p align="center">
+  <img src="./docs/media/netdesk-demo.webp" alt="NetDesk Controller streaming live over encrypted 127.0.0.1 TCP (24 fps)" width="100%" />
+  <br />
+  <sub>Actual <code>reciever.py</code> Tkinter window connected to <code>sender.py</code> over <code>127.0.0.1</code> with a sample desktop feed (live typing, cursor motion, and Monitor 1 &rarr; 2 switch at 24 fps).</sub>
 </p>
 
-<p>
-  <a href="#-live-delta-streaming--multi-monitor">Live Demo</a> •
-  <a href="#-feature-overview">Features</a> •
-  <a href="#-zero-trust-lan-security">Security</a> •
-  <a href="#-files-clipboard--voice">Files & Audio</a> •
-  <a href="#-architecture">Architecture</a> •
-  <a href="#-quick-start">Quick Start</a> •
-  <a href="#-testing--ci">Testing</a>
+## Screenshots
+
+| Host Console (`sender.py`) | Controller (`reciever.py`) |
+| :---: | :---: |
+| <img src="./docs/media/host-console.png" alt="NetDesk Host Console screenshot" width="100%" /> | <img src="./docs/media/controller-gui.png" alt="NetDesk Controller GUI screenshot" width="100%" /> |
+| Listening, password auth, monitor picker, control toggle, live log | Live `1280×720` viewport, monitor switch, file transfer status bar & FPS |
+
+## How Delta Streaming Works
+
+`sender.py` captures the selected monitor with `mss`, resizes to `1280×720`, runs `changed_region()` (`cv2.absdiff`), and only JPEG-encodes the changed bounding box (`q=60`). When the screen is idle, a zero-byte heartbeat (`bbox=None`) is sent instead of a full frame. Switching monitors resets `prev_gray` so a full keyframe is emitted immediately.
+
+<p align="center">
+  <img src="./docs/media/delta-encoding.webp" alt="Real output of sender.changed_region() showing dirty rectangle and JPEG byte savings (24 fps)" width="100%" />
+  <br />
+  <sub>Actual <code>sender.changed_region()</code> output and real JPEG (<code>q=60</code>) payload sizes — typically ~2–5 KB per delta update vs ~43 KB full frame.</sub>
 </p>
 
-</div>
+## Features
 
----
+- **Delta screen streaming** — `cv2.absdiff` dirty-rectangle cropping (`min_ratio=0.0001`), JPEG `q=60`, idle heartbeats
+- **Remote input** — clamped `pyautogui` mouse (`move` / click / scroll, `30ms` move throttle) and shift-aware keyboard chords (`resolve_key_event`), gated by `allow_control`
+- **Multi-monitor** — live display switching from the controller toolbar
+- **Encrypted auth & framing** — `NETDESK\x01` challenge-response (`HMAC-SHA256` over `PBKDF2` `200,000` iters) + `Fernet` (`AES-128-CBC` + `HMAC-SHA256`), capped at `16 MiB`
+- **File transfer** — bidirectional `64 KB` chunks over TCP `:5001` into `downloads/`, with `sanitize_filename()` traversal protection
+- **Clipboard sync** — bidirectional (`400ms` poll) with echo guard (`last_clipboard`)
+- **Voice relay (optional)** — full-duplex `16 kHz` mono `int16` audio encrypted with `Fernet` over UDP `:5002` (requires `pyaudio`)
 
-## ⚡ Feature Overview
+## Architecture
 
-<div align="center">
-  <img src="./docs/media/feature-cards.png" alt="NetDesk Feature Overview" width="100%" />
-</div>
+```mermaid
+flowchart LR
+    subgraph Host["Host (sender.py)"]
+        HUI["HostApp (Tkinter)"]
+        CAP["mss capture (per-thread)"]
+        DEL["cv2.absdiff -> JPEG q60"]
+        INP["pyautogui (clamped)"]
+    end
 
-| Capability | Implementation | Why It Matters |
-| :--- | :--- | :--- |
-| **Delta Video Engine** | `cv2.absdiff` bounding-box crop + JPEG (`q=60`) | Sends only changed screen regions; idle frames emit zero-byte heartbeats |
-| **Full Input Control** | Clamped `pyautogui` mouse + shift-aware `resolve_key_event` | Smooth cursor throttling (`30ms`), scroll wheel, and guarded key up/down |
-| **Multi-Monitor** | `mss` monitor enumeration + live controller switching | Switching displays automatically triggers a fresh full keyframe |
-| **Zero-Plaintext Auth** | `NETDESK\x01` + `16B` salt/challenge + `HMAC-SHA256` | Password never crosses the wire; constant-time `hmac.compare_digest` |
-| **Encrypted Framing** | `PBKDF2` (`200,000` iters) → `Fernet` (`AES-128-CBC` + `HMAC`) | Length-prefixed `4B` frames capped at `MAX_MESSAGE_BYTES` (`16 MiB`) |
-| **File Push & Clipboard** | `64 KB` encrypted chunks + `400ms` echo-guarded poller | `sanitize_filename()` strips traversal paths and saves cleanly to `downloads/` |
-| **UDP Voice Relay** | Optional `AudioLink` (`PyAudio`, `16 kHz` mono `int16`) | Full-duplex `1600 B` Fernet-encrypted datagrams over UDP `:5002` |
+    subgraph Proto["common.py"]
+        AUTH["HMAC-SHA256 Handshake\nPBKDF2 (200k) + Fernet"]
+        FRAME["4B Length + Encrypted\nJSON Header \\n Payload"]
+    end
 
----
+    subgraph Ctrl["Controller (reciever.py)"]
+        CUI["ClientApp (Tkinter Canvas)"]
+        DEC["cv2.imdecode compositor"]
+        EVT["Mouse/Key capture\n+ Monitor picker"]
+    end
 
-## 🖥️ Live Delta Streaming & Multi-Monitor
+    CAP --> DEL --> FRAME
+    FRAME <-->|"TCP :5001"| CUI
+    CUI --> DEC
+    EVT --> FRAME --> INP
+    HUI <--> AUTH <--> CUI
+    Host <-.->|"UDP :5002 (audio.py)"| Ctrl
+```
 
-> **30 FPS Capture:** `sender.py` captures the selected monitor with `mss`, resizes to `1280×720`, computes `changed_region()` via `cv2.absdiff`, and streams only the dirty rectangle to `reciever.py`. Switching monitors immediately resets `prev_gray` for a clean full-frame refresh.
-
-<div align="center">
-  <img src="./docs/media/live-desktop-delta.webp" alt="NetDesk Live Delta Video Streaming and Monitor Switching (30 FPS)" width="100%" />
-</div>
-
----
-
-## 🔐 Zero-Trust LAN Security
-
-> Every session begins with a 5-step challenge-response handshake in `common.py`. Keys are derived per session with `200,000` iterations of `PBKDF2-HMAC-SHA256`, and malformed/corrupted Fernet tokens are rejected cleanly via `InvalidToken` handling.
-
-<div align="center">
-  <img src="./docs/media/security-handshake.webp" alt="NetDesk Challenge-Response Handshake and Fernet Transport (30 FPS)" width="100%" />
-</div>
-
-<details>
-<summary><strong>Inspect Threat Model & Security Controls</strong></summary>
-
-- **Authentication:** `server_handshake()` sends a fresh `16B` random salt and `16B` random challenge; `client_handshake()` responds with `HMAC-SHA256(PBKDF2(password, salt), challenge)`.
-- **Transport Confidentiality & Integrity:** All control messages, video crops, clipboard strings, and file chunks are wrapped in `Fernet` tokens (`AES-128-CBC` + `HMAC-SHA256`).
-- **Frame & Input Guardrails:** Incoming frames are bounded by `MAX_MESSAGE_BYTES` (`16 MiB`), non-dict JSON headers are dropped, mouse coordinates are clamped to monitor bounds, keyboard names are validated against `pyautogui.KEYBOARD_KEYS`, and `allow_control` gates both mouse and keyboard execution.
-- **Path Traversal Protection:** `sanitize_filename()` reduces received file names to a safe basename before writing inside `downloads/`.
-- **Full Threat Model:** See [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md).
-
-</details>
-
----
-
-## 📦 Files, Clipboard & Voice
-
-> Push files from either side over the encrypted control channel, share clipboard text automatically without echo loops, and toggle optional low-latency microphone relay over UDP.
-
-<div align="center">
-  <img src="./docs/media/multifeature-showcase.webp" alt="NetDesk File Transfer, Clipboard Sync, and UDP Voice Relay (30 FPS)" width="100%" />
-</div>
-
----
-
-## 🏗️ Architecture
-
-<div align="center">
-  <img src="./docs/media/architecture-diagram.png" alt="NetDesk System Architecture Diagram" width="100%" />
-</div>
+```mermaid
+sequenceDiagram
+    participant C as Controller (reciever.py)
+    participant H as Host (sender.py)
+    C->>H: NETDESK\x01 (magic header)
+    H->>C: 16B salt + 16B challenge (os.urandom)
+    Note over C: key = PBKDF2-HMAC-SHA256(password, salt, 200k)
+    C->>H: HMAC-SHA256(key, challenge)
+    Note over H: hmac.compare_digest()
+    H->>C: \x01 (OK)
+    C<<->>H: Fernet-encrypted framed messages (max 16 MiB)
+```
 
 | Module | Role |
 | :--- | :--- |
-| [`sender.py`](./sender.py) | Host Tkinter console, per-thread `mss` capture, `cv2.absdiff` delta encoder, `pyautogui` input executor, file pusher |
-| [`reciever.py`](./reciever.py) | Controller Tkinter GUI, `1280×720` live canvas compositor, input capture, monitor picker, file receiver |
-| [`common.py`](./common.py) | Shared protocol constants, `PBKDF2` + `HMAC-SHA256` handshake, `Fernet` framing, `resolve_key_event`, `sanitize_filename` |
-| [`audio.py`](./audio.py) | Optional full-duplex UDP voice relay (`AudioLink`) powered by `PyAudio` |
-| [`tests/`](./tests) | Automated unit, loopback protocol, audio bind-safety, and Tkinter GUI integration tests |
+| [`sender.py`](./sender.py) | Host console, listener, per-thread `mss` capture, delta encoder, input executor, file sender |
+| [`reciever.py`](./reciever.py) | Controller GUI, live canvas compositor, input capture, monitor picker, file receiver |
+| [`common.py`](./common.py) | Shared protocol: auth handshake, `Fernet` framing, key mapping, filename sanitization |
+| [`audio.py`](./audio.py) | Optional encrypted UDP voice relay (`AudioLink`, needs `pyaudio`) |
+| [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) | Security assumptions, mitigations, and known PoC gaps |
 
-### Network Ports
+## Quick Start
 
-| Port | Protocol | Purpose |
-| :--- | :--- | :--- |
-| `5001` | **TCP** | Encrypted control channel (auth handshake, monitor list, delta JPEG frames, mouse/key input, clipboard, files) |
-| `5002` | **UDP** | Optional encrypted microphone audio relay (`16 kHz` mono `int16`) |
-
----
-
-## 🚀 Quick Start
-
-<div align="center">
-  <img src="./docs/media/quickstart-terminal.webp" alt="NetDesk Quick Start and Verification Terminal (30 FPS)" width="100%" />
-</div>
-
-### 1. Install dependencies with `uv`
+<p align="center">
+  <img src="./docs/media/terminal-quickstart.webp" alt="NetDesk installation, lint, and test terminal walkthrough" width="100%" />
+</p>
 
 ```bash
+# Install dependencies (add `--extra audio` for PyAudio voice relay)
 uv sync --extra dev
-```
 
-To include optional UDP voice relay support (`pyaudio`):
-
-```bash
-uv sync --extra dev --extra audio
-```
-
-### 2. Start the Host (machine being shared)
-
-```bash
+# On the host machine (the screen being shared)
 uv run python sender.py
-```
 
-1. Enter a session password and choose which monitor to share.
-2. Click **Start Listener** (listens on `0.0.0.0:5001`).
-3. On macOS, grant **Screen Recording** and **Accessibility** permissions when prompted.
-
-### 3. Start the Controller (machine doing the controlling)
-
-```bash
+# On the controller machine (use 127.0.0.1 to test locally)
 uv run python reciever.py
 ```
 
-1. Enter the Host IP (or `127.0.0.1` for local testing), port `5001`, and password.
-2. Click **Connect**, switch monitors live from the toolbar, or toggle **Audio** / **Send File**.
+1. On the host, enter a password, pick a monitor, and click **Start Listener** (`0.0.0.0:5001`).
+2. On macOS, grant **Screen Recording** and **Accessibility** permissions when prompted.
+3. On the controller, enter the host IP, port `5001`, and the password, then click **Connect**.
 
----
+## Ports
 
-## 🧪 Testing & CI
+| Port | Protocol | Use |
+| :--- | :--- | :--- |
+| `5001` | TCP | Control channel (handshake, video, input, clipboard, files) |
+| `5002` | UDP | Optional encrypted microphone relay |
 
-Automated tests cover handshake authentication, corrupted-frame handling, key mapping, filename sanitization, audio socket cleanup, full `HostSession` loopback streaming/input/file transfer, and `HostApp` ↔ `ClientApp` GUI integration:
+## Testing & CI
 
 ```bash
 uv run --extra dev ruff check .
 uv run --extra dev pytest -q
 ```
 
-- **Current verification:** `ruff check .` clean and `21` tests passing (`pytest`).
-- **Manual smoke testing:** Live OS screen capture (`mss`), live input injection (`pyautogui`), and `PyAudio` microphone hardware relay still benefit from manual end-to-end verification across macOS, Windows, and Linux hosts.
-- **Notes:** `pyautogui.FAILSAFE` is disabled so remote corner moves do not abort sessions. File pushes share TCP `:5001` with video frames, so large transfers temporarily compete with screen updates.
+Automated tests cover handshake authentication, corrupted/malformed `Fernet` frames, key resolution, filename sanitization, audio socket cleanup, full `HostSession` loopback streaming/input/file transfer, and `HostApp` &harr; `ClientApp` GUI integration (`21 passed`).
 
----
+## Status & Notes
 
-<div align="center">
-  <sub>Built with Python • OpenCV • mss • cryptography • Pillow • Tkinter • PyAudio</sub>
-</div>
+Functional proof-of-concept verified locally over `127.0.0.1`. Manual testing is still recommended for live OS screen capture, input injection, and cross-platform behavior (macOS/Windows/Linux).
+
+- `pyautogui.FAILSAFE` is disabled so remote corner moves do not abort sessions.
+- Large file transfers share TCP `:5001` with video updates and will temporarily compete with frame streaming.
+- See [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) for current mitigations and known limitations.
