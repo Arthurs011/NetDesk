@@ -3,10 +3,9 @@ import hashlib
 import hmac
 import json
 import os
-import socket
 import struct
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 MAGIC = b"NETDESK\x01"
 CONTROL_PORT = 5001
@@ -24,6 +23,7 @@ AUDIO_CHANNELS = 1
 SIZE_PACK = struct.Struct("!I")
 AUTH_BLOCK = struct.Struct("!16s16s")
 DIGEST_LEN = 32
+MAX_MESSAGE_BYTES = 16 * 1024 * 1024  # hard cap for control/file chunks
 
 
 def derive_password_key(password, salt):
@@ -71,7 +71,11 @@ def server_handshake(conn, password):
         return None
 
     salt, challenge = build_auth_challenge()
-    conn.sendall(AUTH_BLOCK.pack(salt, challenge))
+
+    try:
+        conn.sendall(AUTH_BLOCK.pack(salt, challenge))
+    except OSError:
+        return None
 
     response = recv_exact(conn, DIGEST_LEN)
 
@@ -80,16 +84,22 @@ def server_handshake(conn, password):
 
     expected = auth_response(password, salt, challenge)
 
-    if not hmac.compare_digest(response, expected):
-        conn.sendall(b"\x00")
-        return None
+    try:
+        if not hmac.compare_digest(response, expected):
+            conn.sendall(b"\x00")
+            return None
 
-    conn.sendall(b"\x01")
+        conn.sendall(b"\x01")
+    except OSError:
+        return None
     return make_fernet(password, salt)
 
 
 def client_handshake(conn, password):
-    conn.sendall(MAGIC)
+    try:
+        conn.sendall(MAGIC)
+    except OSError as exc:
+        return None, f"Handshake failed ({exc})"
 
     block = recv_exact(conn, AUTH_BLOCK.size)
 
@@ -97,7 +107,10 @@ def client_handshake(conn, password):
         return None, "No response from server"
 
     salt, challenge = AUTH_BLOCK.unpack(block)
-    conn.sendall(auth_response(password, salt, challenge))
+    try:
+        conn.sendall(auth_response(password, salt, challenge))
+    except OSError as exc:
+        return None, f"Handshake failed ({exc})"
 
     status = recv_exact(conn, 1)
 
@@ -109,7 +122,11 @@ def client_handshake(conn, password):
 
 def send_message(conn, fernet, header, payload=b""):
     body = json.dumps(header).encode("utf-8") + b"\n" + payload
+    if len(body) > MAX_MESSAGE_BYTES:
+        raise ValueError(f"message too large: {len(body)} > {MAX_MESSAGE_BYTES}")
     encrypted = fernet.encrypt(body)
+    if len(encrypted) > MAX_MESSAGE_BYTES:
+        raise ValueError(f"encrypted message too large: {len(encrypted)} > {MAX_MESSAGE_BYTES}")
     conn.sendall(SIZE_PACK.pack(len(encrypted)) + encrypted)
 
 
@@ -121,7 +138,7 @@ def recv_message(conn, fernet):
 
     size = SIZE_PACK.unpack(size_data)[0]
 
-    if size <= 0 or size > 512 * 1024 * 1024:
+    if size <= 0 or size > MAX_MESSAGE_BYTES:
         return None, None
 
     encrypted = recv_exact(conn, size)
@@ -129,13 +146,22 @@ def recv_message(conn, fernet):
     if encrypted is None:
         return None, None
 
-    body = fernet.decrypt(encrypted)
+    try:
+        body = fernet.decrypt(encrypted)
+    except InvalidToken:
+        return None, None
     head, sep, payload = body.partition(b"\n")
 
     if not sep:
         return None, None
 
-    return json.loads(head.decode("utf-8")), payload
+    try:
+        header = json.loads(head.decode("utf-8"))
+    except Exception:
+        return None, None
+    if not isinstance(header, dict):
+        return None, None
+    return header, payload
 
 
 SHIFT_SYMBOLS = {
@@ -187,8 +213,8 @@ TK_SPECIAL_KEYS = {
     "printscreen": "printscreen",
 }
 
-for _index in range(1, 36):
-    TK_SPECIAL_KEYS["f%d" % _index] = "f%d" % _index
+for _index in range(1, 25):
+    TK_SPECIAL_KEYS[f"f{_index}"] = f"f{_index}"
 
 DIRECT_KEYS = set(
     "abcdefghijklmnopqrstuvwxyz0123456789 .-/~;'[]`\\,=`"
@@ -208,9 +234,18 @@ def resolve_key_event(char, keysym):
         elif char.lower() in DIRECT_KEYS:
             names.append(char.lower())
     else:
-        key = TK_SPECIAL_KEYS.get(keysym.lower())
-
+        keysym_lower = str(keysym).lower()
+        key = TK_SPECIAL_KEYS.get(keysym_lower)
         if key:
             names.append(key)
+        elif len(keysym_lower) == 1 and keysym_lower in DIRECT_KEYS:
+            names.append(keysym_lower)
 
     return names
+
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename((name or "").replace("\\", "/")).strip()
+    if not name or name in {".", ".."}:
+        return "file.bin"
+    return name

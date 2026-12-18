@@ -1,13 +1,15 @@
 import os
+import queue
+import socket
 import threading
 import time
+import tkinter as tk
+from tkinter import filedialog, scrolledtext
 
 import cv2
 import mss
 import numpy as np
 import pyautogui
-import tkinter as tk
-from tkinter import filedialog, scrolledtext
 
 from audio import HAVE_AUDIO, AudioLink
 from common import (
@@ -15,8 +17,9 @@ from common import (
     CONTROL_PORT,
     FRAME_HEIGHT,
     FRAME_WIDTH,
-    send_message,
     recv_message,
+    sanitize_filename,
+    send_message,
     server_handshake,
 )
 
@@ -49,18 +52,22 @@ class HostSession:
         self.send_lock = threading.Lock()
         self.running = True
         self.audio_link = None
-        self.screen = None
-        self.monitor_index = 1
+        self.monitors = []
+        selected = getattr(app, "selected_monitor", 1)
+        self.monitor_index = selected if isinstance(selected, int) and selected >= 1 else 1
         self.closed = False
         self.download_dir = os.path.join(os.getcwd(), "downloads")
         os.makedirs(self.download_dir, exist_ok=True)
         self.file_handle = None
+        self.file_name = ""
         self.file_received = 0
-        self.app.log("Session authenticated: %s" % (addr[0],))
+        self.app.log(f"Session authenticated: {addr[0]}")
         self.app.set_session(self)
 
     def send(self, header, payload=b""):
         with self.send_lock:
+            if self.closed:
+                return
             send_message(self.conn, self.fernet, header, payload)
 
     def close(self):
@@ -70,7 +77,16 @@ class HostSession:
         self.closed = True
         self.running = False
         self.stop_audio()
-        self.conn.close()
+        if self.file_handle is not None:
+            try:
+                self.file_handle.close()
+            except OSError:
+                pass
+            self.file_handle = None
+        try:
+            self.conn.close()
+        except OSError:
+            pass
         self.app.set_session(None)
         self.app.log("Session closed.")
 
@@ -78,11 +94,12 @@ class HostSession:
         video_thread = None
 
         try:
-            self.screen = mss.mss()
+            with mss.mss() as screen:
+                self.monitors = [dict(mon) for mon in screen.monitors]
 
             monitors = []
 
-            for idx, mon in enumerate(self.screen.monitors):
+            for idx, mon in enumerate(self.monitors):
                 if idx == 0:
                     continue
 
@@ -94,7 +111,14 @@ class HostSession:
                     "top": mon["top"],
                 })
 
-            self.send({"type": "monitors", "list": monitors})
+            if monitors and not (1 <= self.monitor_index < len(self.monitors)):
+                self.monitor_index = 1
+
+            self.send({
+                "type": "monitors",
+                "list": monitors,
+                "selected": self.monitor_index,
+            })
 
             video_thread = threading.Thread(
                 target=self.video_loop, daemon=True
@@ -130,7 +154,11 @@ class HostSession:
             elif msg_type == "monitor":
                 new_index = header.get("index")
 
-                if isinstance(new_index, int) and new_index >= 1:
+                if (
+                    isinstance(new_index, int)
+                    and not isinstance(new_index, bool)
+                    and 1 <= new_index < len(self.monitors)
+                ):
                     self.monitor_index = new_index
 
             elif msg_type == "clipboard":
@@ -148,40 +176,59 @@ class HostSession:
                 self._finish_receive_file(header.get("name", ""))
 
     def _start_receive_file(self, header):
-        name = os.path.basename(header.get("name", "file.bin"))
+        if self.file_handle is not None:
+            try:
+                self.file_handle.close()
+            except OSError:
+                pass
+            self.file_handle = None
 
-        self.file_handle = open(
-            os.path.join(self.download_dir, name), "wb"
-        )
-
+        name = sanitize_filename(header.get("name", "file.bin"))
+        target = os.path.join(self.download_dir, name)
+        self.file_handle = open(target, "wb")
         self.file_received = 0
-        self.app.log("Receiving %s..." % name)
+        self.file_name = name
+        self.app.log(f"Receiving {name}...")
 
     def _finish_receive_file(self, name):
         if self.file_handle is not None:
             self.file_handle.close()
             self.file_handle = None
-
-        self.app.log(
-            "Received %s (%d bytes)" % (name, self.file_received)
-        )
+        name = sanitize_filename(self.file_name or name)
+        self.file_name = ""
+        self.app.log(f"Received {name} ({self.file_received} bytes)")
 
     def handle_mouse(self, command):
-        if not self.app.allow_control.get():
+        if not self.app.is_control_enabled():
             return
 
-        monitor = self.screen.monitors[self.monitor_index]
+        idx = self.monitor_index
+        if not (1 <= idx < len(self.monitors)):
+            return
+
+        monitor = self.monitors[idx]
         action = command.get("action")
         m_width = monitor["width"]
         m_height = monitor["height"]
 
         if action == "move":
-            x = int(command["x"] * m_width / FRAME_WIDTH)
-            y = int(command["y"] * m_height / FRAME_HEIGHT)
+            raw_x = command.get("x")
+            raw_y = command.get("y")
+            if (
+                not isinstance(raw_x, (int, float))
+                or isinstance(raw_x, bool)
+                or not isinstance(raw_y, (int, float))
+                or isinstance(raw_y, bool)
+            ):
+                return
+            x = max(0, min(m_width - 1, int(raw_x * m_width / FRAME_WIDTH)))
+            y = max(0, min(m_height - 1, int(raw_y * m_height / FRAME_HEIGHT)))
             pyautogui.moveTo(monitor["left"] + x, monitor["top"] + y)
 
         elif action == "scroll":
-            pyautogui.scroll(int(command.get("amount", 0)))
+            amount = command.get("amount", 0)
+            if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                pyautogui.scroll(int(amount))
 
         elif action in (
             "left_down", "left_up", "right_down",
@@ -195,69 +242,92 @@ class HostSession:
                 pyautogui.mouseUp(button=button)
 
     def handle_key(self, command):
+        if not self.app.is_control_enabled():
+            return
+
         names = command.get("names", [])
+        if not isinstance(names, list):
+            return
+        valid_names = [
+            name for name in names
+            if isinstance(name, str) and name in pyautogui.KEYBOARD_KEYS
+        ]
+        if not valid_names:
+            return
+
         action = command.get("action")
 
         if action == "down":
-            for name in names:
+            for name in valid_names:
                 pyautogui.keyDown(name)
 
         elif action == "up":
-            for name in reversed(names):
+            for name in reversed(valid_names):
                 pyautogui.keyUp(name)
 
     def video_loop(self):
         prev_gray = None
+        last_monitor_index = None
         prev_time = time.monotonic()
         fps = 0.0
 
         try:
-            while self.running:
-                monitor = self.screen.monitors[self.monitor_index]
-                shot = self.screen.grab(monitor)
+            with mss.mss() as screen:
+                while self.running:
+                    idx = self.monitor_index
+                    if not (1 <= idx < len(screen.monitors)):
+                        time.sleep(0.05)
+                        continue
 
-                frame = np.array(shot)
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-                frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    if idx != last_monitor_index:
+                        prev_gray = None
+                        last_monitor_index = idx
 
-                if prev_gray is None:
-                    bbox = [0, 0, FRAME_WIDTH, FRAME_HEIGHT]
-                else:
-                    bbox = changed_region(prev_gray, gray)
+                    monitor = screen.monitors[idx]
+                    shot = screen.grab(monitor)
 
-                prev_gray = gray
-                now = time.monotonic()
-                delta = now - prev_time
+                    frame = np.array(shot)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                    frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT))
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-                if delta > 0:
-                    fps = fps * 0.9 + (1.0 / delta) * 0.1
+                    if prev_gray is None:
+                        bbox = [0, 0, FRAME_WIDTH, FRAME_HEIGHT]
+                    else:
+                        bbox = changed_region(prev_gray, gray)
 
-                prev_time = now
+                    prev_gray = gray
+                    now = time.monotonic()
+                    delta = now - prev_time
 
-                if bbox is None:
-                    self.send(
-                        {"type": "video", "bbox": None, "fps": round(fps, 1)}
-                    )
-                else:
-                    x0, y0, w, h = bbox
-                    crop = frame[y0:y0 + h, x0:x0 + w]
+                    if delta > 0:
+                        fps = fps * 0.9 + (1.0 / delta) * 0.1
 
-                    success, encoded = cv2.imencode(
-                        ".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 60]
-                    )
+                    prev_time = now
 
-                    if success:
+                    if bbox is None:
                         self.send(
-                            {
-                                "type": "video",
-                                "bbox": bbox,
-                                "fps": round(fps, 1),
-                            },
-                            encoded.tobytes(),
+                            {"type": "video", "bbox": None, "fps": round(fps, 1)}
+                        )
+                    else:
+                        x0, y0, w, h = bbox
+                        crop = frame[y0:y0 + h, x0:x0 + w]
+
+                        success, encoded = cv2.imencode(
+                            ".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 60]
                         )
 
-                time.sleep(0.02)
+                        if success:
+                            self.send(
+                                {
+                                    "type": "video",
+                                    "bbox": bbox,
+                                    "fps": round(fps, 1),
+                                },
+                                encoded.tobytes(),
+                            )
+
+                    time.sleep(0.02)
 
         except (OSError, ConnectionError):
             self.close()
@@ -286,7 +356,7 @@ class HostSession:
                     sent += len(chunk)
 
             self.send({"type": "file_end", "name": filename})
-            self.app.log("File sent: %s" % filename)
+            self.app.log(f"File sent: {filename}")
 
         except (OSError, ConnectionError):
             self.app.log("File transfer failed.")
@@ -314,8 +384,17 @@ class HostApp:
         self.server_socket = None
         self.session = None
         self.last_clipboard = None
+        self._password = ""
+        self._control_enabled = True
+        self.selected_monitor = 1
+        self._ui_queue = queue.SimpleQueue()
+        self._closing = False
 
         self.build_ui()
+        self.root.after(20, self._drain_ui_queue)
+
+    def is_control_enabled(self):
+        return self._control_enabled
 
     def build_ui(self):
         frame = tk.Frame(self.root, padx=16, pady=12)
@@ -347,16 +426,19 @@ class HostApp:
 
         tk.Label(options, text="Password:").grid(row=1, column=0, sticky="e", pady=(4, 0))
         self.password_var = tk.StringVar()
+        self.password_var.trace_add("write", self._on_password_change)
         tk.Entry(options, textvariable=self.password_var, show="*").grid(
             row=1, column=1, sticky="w", padx=6, pady=(4, 0)
         )
 
         tk.Label(options, text="Share monitor:").grid(row=2, column=0, sticky="e", pady=(4, 0))
         self.monitor_var = tk.IntVar(value=0)
+        self.monitor_var.trace_add("write", self._on_monitor_change)
         self.monitor_list = tk.OptionMenu(options, self.monitor_var, 0)
         self.monitor_list.grid(row=2, column=1, sticky="w", padx=6, pady=(4, 0))
 
         self.allow_control = tk.BooleanVar(value=True)
+        self.allow_control.trace_add("write", self._on_control_change)
         tk.Checkbutton(
             frame,
             text="Allow remote mouse & keyboard control",
@@ -365,7 +447,10 @@ class HostApp:
 
         self.audio_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
-            frame, text="Enable audio (microphone relay)", variable=self.audio_var
+            frame,
+            text="Enable audio (microphone relay)",
+            variable=self.audio_var,
+            command=self._sync_audio,
         ).pack(anchor="w")
 
         buttons = tk.Frame(frame)
@@ -392,18 +477,59 @@ class HostApp:
         self.log_text.pack(fill="both", expand=True, pady=(4, 0))
 
         self.root.after(400, self._poll_clipboard)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _on_password_change(self, *_args):
+        self._password = self.password_var.get()
+
+    def _on_control_change(self, *_args):
+        self._control_enabled = bool(self.allow_control.get())
+
+    def _on_monitor_change(self, *_args):
+        try:
+            idx = self.monitor_var.get()
+        except tk.TclError:
+            return
+        if idx >= 1:
+            self.selected_monitor = idx
+            if self.session is not None and idx < len(self.session.monitors):
+                self.session.monitor_index = idx
+
+    def on_close(self):
+        self._closing = True
+        self.stop_listener()
+        self.root.destroy()
+
+    def _run_on_ui(self, fn):
+        if not self._closing:
+            self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self):
+        if self._closing:
+            return
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        if not self._closing:
+            self.root.after(20, self._drain_ui_queue)
 
     def log(self, message):
         def _write():
             self.log_text.configure(state="normal")
             self.log_text.insert(
                 "end",
-                "%s> %s\n" % (time.strftime("%H:%M:%S"), message),
+                f"{time.strftime('%H:%M:%S')}> {message}\n",
             )
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
 
-        self.root.after(0, _write)
+        self._run_on_ui(_write)
 
     def set_session(self, session):
         def _update():
@@ -414,22 +540,26 @@ class HostApp:
 
             if session is not None:
                 self.status_label.configure(
-                    text="Connected: %s" % (session.addr[0],), fg="#2b7"
+                    text=f"Connected: {session.addr[0]}", fg="#2b7"
                 )
                 self._sync_audio()
-            else:
+            elif self.running:
                 self.status_label.configure(text="Waiting for connection", fg="#fa0")
 
-        self.root.after(0, _update)
+        self._run_on_ui(_update)
 
     def _sync_audio(self):
-        should_use = self.audio_var.get() and self.session is not None
+        if self.session is None:
+            return
+
+        should_use = self.audio_var.get()
 
         if should_use and self.session.audio_link is None:
             enabled = self.session.enable_audio()
 
             if not enabled:
                 self.log("Audio unavailable (install pyaudio).")
+                self.audio_var.set(False)
         elif not should_use:
             self.session.stop_audio()
 
@@ -443,23 +573,29 @@ class HostApp:
             self.log("Invalid port.")
             return
 
-        import socket as _socket
-
         try:
-            self.server_socket = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-            self.server_socket.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.server_socket.bind(("0.0.0.0", port))
             self.server_socket.listen(2)
         except OSError as error:
-            self.log("Could not bind port: %s" % error)
+            if self.server_socket is not None:
+                try:
+                    self.server_socket.close()
+                except OSError:
+                    pass
+                self.server_socket = None
+            self.log(f"Could not bind port: {error}")
             return
 
+        self._password = self.password_var.get()
+        self._control_enabled = bool(self.allow_control.get())
         self.running = True
         self._load_monitors()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.status_label.configure(text="Listening on port %d" % port, fg="#2b7")
-        self.log("Listening on 0.0.0.0:%d" % port)
+        self.status_label.configure(text=f"Listening on port {port}", fg="#2b7")
+        self.log(f"Listening on 0.0.0.0:{port}")
 
         threading.Thread(target=self._accept_loop, daemon=True).start()
 
@@ -470,29 +606,37 @@ class HostApp:
             except OSError:
                 break
 
-            self.log("Incoming connection from %s" % (addr[0],))
+            self.log(f"Incoming connection from {addr[0]}")
+            password = self._password
 
-            if not self.password_var.get():
+            if not password:
                 self.log("Set a password first.")
                 conn.close()
                 continue
 
-            fernet = server_handshake(conn, self.password_var.get())
+            try:
+                fernet = server_handshake(conn, password)
 
-            if fernet is None:
-                conn.close()
-                self.log("Handshake failed (bad password).")
-                continue
+                if fernet is None:
+                    conn.close()
+                    self.log("Handshake failed (bad password).")
+                    continue
 
-            session = HostSession(
-                conn, fernet, addr, self.password_var.get(), self
-            )
-            session.start()
+                session = HostSession(
+                    conn, fernet, addr, password, self
+                )
+                session.start()
+            except Exception as exc:
+                self.log(f"Session error: {exc}")
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def _load_monitors(self):
         try:
-            screen = mss.mss()
-            monitors = screen.monitors
+            with mss.mss() as screen:
+                monitors = screen.monitors
 
             menu = self.monitor_list["menu"]
             menu.delete(0, "end")
@@ -500,7 +644,7 @@ class HostApp:
             for idx in range(1, len(monitors)):
                 mon = monitors[idx]
                 menu.add_command(
-                    label="Monitor %d (%dx%d)" % (idx, mon["width"], mon["height"]),
+                    label=f"Monitor {idx} ({mon['width']}x{mon['height']})",
                     command=lambda i=idx: self.monitor_var.set(i),
                 )
 
@@ -535,7 +679,7 @@ class HostApp:
         if not path:
             return
 
-        self.log("Sending file: %s" % os.path.basename(path))
+        self.log(f"Sending file: {os.path.basename(path)}")
         threading.Thread(
             target=self.session.push_file, args=(path,), daemon=True
         ).start()
@@ -549,7 +693,7 @@ class HostApp:
             self.root.clipboard_append(text)
             self.last_clipboard = text
 
-        self.root.after(0, _set)
+        self._run_on_ui(_set)
         self.log("Clipboard received from controller.")
 
     def _poll_clipboard(self):
@@ -560,7 +704,7 @@ class HostApp:
                 if text and text != self.last_clipboard:
                     self.last_clipboard = text
                     self.session.send({"type": "clipboard", "text": text})
-            except tk.TclError:
+            except (tk.TclError, OSError, ConnectionError):
                 pass
 
         self.root.after(400, self._poll_clipboard)

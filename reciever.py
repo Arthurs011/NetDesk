@@ -1,14 +1,15 @@
 import os
+import queue
+import socket
 import subprocess
 import sys
 import threading
 import time
-
-import cv2
-import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+import cv2
+import numpy as np
 from PIL import Image, ImageTk
 
 from audio import HAVE_AUDIO, AudioLink
@@ -17,10 +18,11 @@ from common import (
     CONTROL_PORT,
     FRAME_HEIGHT,
     FRAME_WIDTH,
-    resolve_key_event,
-    send_message,
-    recv_message,
     client_handshake,
+    recv_message,
+    resolve_key_event,
+    sanitize_filename,
+    send_message,
 )
 
 
@@ -48,10 +50,14 @@ class ClientApp:
         self.last_clipboard = None
         self.audio_link = None
         self.file_handle = None
+        self.file_name = ""
         self.file_size = 0
         self.file_received = 0
+        self._ui_queue = queue.SimpleQueue()
+        self._closing = False
 
         self.build_ui()
+        self.root.after(20, self._drain_ui_queue)
 
     def build_ui(self):
         top = tk.Frame(self.root, padx=10, pady=8)
@@ -130,26 +136,48 @@ class ClientApp:
 
         self.root.bind_all("<KeyPress>", self.on_key_press)
         self.root.bind_all("<KeyRelease>", self.on_key_release)
+        self.root.bind("<FocusOut>", self.on_focus_out)
 
         self.root.after(33, self._render_tick)
         self.root.after(400, self._poll_clipboard)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    def send_input(self, msg_type, payload):
-        if not self.connected:
-            return
+    def _run_on_ui(self, fn):
+        if not self._closing:
+            self._ui_queue.put(fn)
 
+    def _drain_ui_queue(self):
+        if self._closing:
+            return
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        if not self._closing:
+            self.root.after(20, self._drain_ui_queue)
+
+    def send_input(self, msg_type, payload):
         message = dict(payload)
         message["type"] = msg_type
 
         with self.send_lock:
-            send_message(self.sock, self.fernet, message)
+            if not self.connected or self.sock is None:
+                return
+            try:
+                send_message(self.sock, self.fernet, message)
+            except (OSError, ConnectionError):
+                self._run_on_ui(self.disconnect)
 
     def log_status(self, text, color="#666"):
         def _update():
             self.status_label.configure(text=text, fg=color)
 
-        self.root.after(0, _update)
+        self._run_on_ui(_update)
 
     def connect(self):
         if self.connected:
@@ -169,40 +197,41 @@ class ClientApp:
 
         def do_connect():
             error = None
+            sock = None
+            fernet = None
 
             try:
                 sock = socket.create_connection((host, port), timeout=8)
                 sock.settimeout(None)
-            except OSError as exc:
-                error = "Cannot reach %s:%d (%s)" % (host, port, exc)
-
-            if error is None:
                 fernet, error = client_handshake(sock, password)
+            except OSError as exc:
+                error = f"Cannot reach {host}:{port} ({exc})"
 
             if error is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
 
-                self.root.after(0, lambda err=error: self._connect_failed(err))
+                self._run_on_ui(lambda err=error: self._connect_failed(err))
                 return
 
-            self.root.after(
-                0, lambda s=sock, f=fernet, h=host: self._connected(s, f, h)
+            self._run_on_ui(
+                lambda s=sock, f=fernet, h=host: self._connected(s, f, h)
             )
 
         threading.Thread(target=do_connect, daemon=True).start()
 
     def _connect_failed(self, error):
         self.connect_btn.configure(state="normal")
-        self.log_status("Failed: %s" % error, "#c33")
+        self.log_status(f"Failed: {error}", "#c33")
 
     def _connected(self, sock, fernet, host):
         self.sock = sock
         self.fernet = fernet
         self.connected = True
-        self.log_status("Connected to %s" % host, "#2b7")
+        self.log_status(f"Connected to {host}", "#2b7")
         self.connect_btn.configure(state="disabled")
         self.disconnect_btn.configure(state="normal")
         self.monitor_menu.config(state="normal")
@@ -210,18 +239,43 @@ class ClientApp:
         self.recv_thread = threading.Thread(target=self.recv_loop, daemon=True)
         self.recv_thread.start()
 
+    def release_all_keys(self):
+        if not self.pressed_keys:
+            return
+        pending = list(self.pressed_keys.values())
+        self.pressed_keys.clear()
+        for names in pending:
+            self.send_input("key", {"action": "up", "names": list(reversed(names))})
+
     def disconnect(self):
         if not self.connected:
             return
 
+        self.release_all_keys()
         self.connected = False
         self.stop_audio()
 
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        if self.file_handle is not None:
+            try:
+                self.file_handle.close()
+            except OSError:
+                pass
+            self.file_handle = None
 
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+        self.fernet = None
+        with self.frame_lock:
+            self.frame.fill(0)
+            self.latest_image = None
+
+        self.canvas.delete("all")
+        self.fps_label.configure(text="FPS: -")
         self.log_status("Disconnected", "#c33")
         self.connect_btn.configure(state="normal")
         self.disconnect_btn.configure(state="disabled")
@@ -229,6 +283,7 @@ class ClientApp:
         self.monitor_var.set("")
 
     def on_close(self):
+        self._closing = True
         self.disconnect()
         self.root.destroy()
 
@@ -245,7 +300,7 @@ class ClientApp:
             msg_type = header.get("type")
 
             if msg_type == "monitors":
-                self.root.after(0, lambda h=header: self._apply_monitors(h))
+                self._run_on_ui(lambda h=header: self._apply_monitors(h))
 
             elif msg_type == "video":
                 self.handle_video(header, payload)
@@ -254,8 +309,7 @@ class ClientApp:
                 text = header.get("text", "")
 
                 if text:
-                    self.last_clipboard = text
-                    self.root.after(0, lambda t=text: self._set_clipboard(t))
+                    self._run_on_ui(lambda t=text: self._set_clipboard(t))
 
             elif msg_type == "file_meta":
                 self._start_receive_file(header)
@@ -266,7 +320,7 @@ class ClientApp:
             elif msg_type == "file_end":
                 self._finish_receive_file(header.get("name", ""))
 
-        self.root.after(0, self.disconnect)
+        self._run_on_ui(self.disconnect)
 
     def _apply_monitors(self, header):
         self.monitors = header.get("list", [])
@@ -274,20 +328,20 @@ class ClientApp:
         menu.delete(0, "end")
 
         for mon in self.monitors:
-            label = "Monitor %d (%dx%d)" % (
-                mon["index"], mon["width"], mon["height"]
-            )
+            label = f"Monitor {mon['index']} ({mon['width']}x{mon['height']})"
             menu.add_command(
                 label=label,
                 command=lambda i=mon["index"]: self._select_monitor(i),
             )
 
         if self.monitors:
-            self.monitor_var.set("Monitor %d" % self.monitors[0]["index"])
-            self._select_monitor(self.monitors[0]["index"])
+            selected = header.get("selected")
+            indices = {mon["index"] for mon in self.monitors}
+            target_idx = selected if selected in indices else self.monitors[0]["index"]
+            self._select_monitor(target_idx)
 
     def _select_monitor(self, index):
-        self.monitor_var.set("Monitor %d" % index)
+        self.monitor_var.set(f"Monitor {index}")
         self.send_input("monitor", {"index": index})
 
     def change_monitor(self, _value):
@@ -296,36 +350,47 @@ class ClientApp:
     def handle_video(self, header, payload):
         bbox = header.get("bbox")
 
-        if bbox is not None:
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
             x, y, w, h = bbox
-            image = cv2.imdecode(
-                np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR
-            )
+            if (
+                all(isinstance(v, int) and not isinstance(v, bool) for v in (x, y, w, h))
+                and 0 <= x < FRAME_WIDTH
+                and 0 <= y < FRAME_HEIGHT
+                and w > 0
+                and h > 0
+            ):
+                image = cv2.imdecode(
+                    np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR
+                )
 
-            if image is not None:
-                if image.shape[1] != w or image.shape[0] != h:
-                    image = cv2.resize(image, (w, h))
+                if image is not None:
+                    x1 = min(x + w, FRAME_WIDTH)
+                    y1 = min(y + h, FRAME_HEIGHT)
+                    target_w = x1 - x
+                    target_h = y1 - y
 
-                x1 = min(x + w, FRAME_WIDTH)
-                y1 = min(y + h, FRAME_HEIGHT)
+                    if image.shape[1] != target_w or image.shape[0] != target_h:
+                        image = cv2.resize(image, (target_w, target_h))
 
-                with self.frame_lock:
-                    self.frame[y:y1, x:x1] = image
-
-                rgb = cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB)
-                self.latest_image = Image.fromarray(rgb)
+                    with self.frame_lock:
+                        self.frame[y:y1, x:x1] = image
+                        rgb = cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB)
+                        self.latest_image = Image.fromarray(rgb)
 
         fps = header.get("fps")
 
         if fps:
             def _update_fps(value=fps):
-                self.fps_label.configure(text="FPS: %s" % value)
+                self.fps_label.configure(text=f"FPS: {value}")
 
-            self.root.after(0, _update_fps)
+            self._run_on_ui(_update_fps)
 
     def _render_tick(self):
-        if self.latest_image is not None:
-            self.canvas_image = ImageTk.PhotoImage(self.latest_image)
+        with self.frame_lock:
+            image = self.latest_image
+
+        if image is not None:
+            self.canvas_image = ImageTk.PhotoImage(image)
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, image=self.canvas_image, anchor="nw")
 
@@ -338,22 +403,29 @@ class ClientApp:
             return
 
         self.last_move_time = now
+        x = max(0, min(FRAME_WIDTH - 1, event.x))
+        y = max(0, min(FRAME_HEIGHT - 1, event.y))
         self.send_input("mouse", {
             "action": "move",
-            "x": event.x,
-            "y": event.y,
+            "x": x,
+            "y": y,
         })
 
     def on_mouse_button(self, event, button, state):
         self.send_input("mouse", {
-            "action": "%s_%s" % (button, state)
+            "action": f"{button}_{state}"
         })
 
     def on_mouse_wheel(self, event):
+        if event.delta == 0:
+            return
         amount = 1 if event.delta > 0 else -1
         self.send_input("mouse", {"action": "scroll", "amount": amount})
 
     def on_key_press(self, event):
+        if not self.connected or isinstance(event.widget, tk.Entry):
+            return
+
         names = resolve_key_event(event.char, event.keysym)
 
         if not names:
@@ -366,6 +438,9 @@ class ClientApp:
         self.send_input("key", {"action": "down", "names": names})
 
     def on_key_release(self, event):
+        if isinstance(event.widget, tk.Entry):
+            return
+
         names = self.pressed_keys.pop(event.keycode, None)
 
         if not names:
@@ -373,9 +448,14 @@ class ClientApp:
 
         self.send_input("key", {"action": "up", "names": list(reversed(names))})
 
+    def on_focus_out(self, event):
+        if event.widget is self.root:
+            self.release_all_keys()
+
     def _set_clipboard(self, text):
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
+        self.last_clipboard = text
 
     def _poll_clipboard(self):
         if self.connected:
@@ -391,15 +471,19 @@ class ClientApp:
         self.root.after(400, self._poll_clipboard)
 
     def _start_receive_file(self, header):
-        name = os.path.basename(header.get("name", "file.bin"))
+        if self.file_handle is not None:
+            try:
+                self.file_handle.close()
+            except OSError:
+                pass
+            self.file_handle = None
+
+        name = sanitize_filename(header.get("name", "file.bin"))
         self.file_size = header.get("size", 0)
         self.file_received = 0
-
-        self.file_handle = open(
-            os.path.join(self.download_dir, name), "wb"
-        )
-
-        self.log_status("Receiving %s..." % name, "#fa0")
+        self.file_name = name
+        self.file_handle = open(os.path.join(self.download_dir, name), "wb")
+        self.log_status(f"Receiving {name}...", "#fa0")
 
     def _append_file(self, payload):
         if self.file_handle is not None:
@@ -410,10 +494,9 @@ class ClientApp:
         if self.file_handle is not None:
             self.file_handle.close()
             self.file_handle = None
-
-        self.log_status(
-            "Received %s (%d bytes)" % (name, self.file_received), "#2b7"
-        )
+        name = sanitize_filename(self.file_name or name)
+        self.file_name = ""
+        self.log_status(f"Received {name} ({self.file_received} bytes)", "#2b7")
 
     def toggle_audio(self):
         if not self.connected:
@@ -453,7 +536,7 @@ class ClientApp:
         if not path:
             return
 
-        self.log_status("Sending %s..." % os.path.basename(path), "#fa0")
+        self.log_status(f"Sending {os.path.basename(path)}...", "#fa0")
 
         def worker():
             name = os.path.basename(path)
@@ -470,18 +553,22 @@ class ClientApp:
                             break
 
                         with self.send_lock:
+                            if not self.connected or self.sock is None:
+                                return
                             send_message(
                                 self.sock, self.fernet,
                                 {"type": "file_chunk"}, chunk,
                             )
 
                 with self.send_lock:
+                    if not self.connected or self.sock is None:
+                        return
                     send_message(
                         self.sock, self.fernet,
                         {"type": "file_end", "name": name},
                     )
 
-                self.log_status("Sent %s" % name, "#2b7")
+                self.log_status(f"Sent {name}", "#2b7")
             except (OSError, ConnectionError):
                 self.log_status("File send failed.", "#c33")
 

@@ -4,3 +4,5 @@ downloads/
 .DS_Store
 venv/
 .venv/
+.ruff_cache/
+.pytest_cache/
